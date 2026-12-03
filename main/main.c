@@ -13,6 +13,10 @@
 #include "demo.h"
 #include "demo_navigation.h"
 #include "key_guard.h"
+#include "card_app.h"
+#include "card_blufi.h"
+#include "card_net.h"
+#include "card_prov.h"
 #include "ui_pixel.h"
 #include "lvgl.h"
 #include "esp_log.h"
@@ -42,6 +46,10 @@ static const demo_entry_t DEMOS[] = {
 };
 #define DEMO_COUNT (sizeof(DEMOS) / sizeof(DEMOS[0]))
 #define INPUT_QUEUE_DEPTH 8
+
+// 界面模式:true = 证件卡应用(开机默认);false = 硬件测试菜单/测试页。
+// 维护入口:卡片主页 OK 长按进入菜单;测试页 OK 长按返回卡片主页。
+static bool s_in_card;
 
 typedef struct {
     bsp_btn_t btn;
@@ -104,6 +112,21 @@ static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
 }
 
 static void process_input(const input_event_t *input) {
+    // 卡片应用模式:按键整体转交,应用内部决定语义与锁范围。
+    if (s_in_card) {
+        if (input->event == BSP_BTN_RELEASE) return;
+        card_app_key(input->btn, input->event);
+        if (card_app_take_menu_request()) {
+            // 主页 OK 长按:退出卡片应用,进入硬件测试菜单(维护入口)。
+            if (!bsp_lvgl_lock(500)) return;
+            card_app_exit();
+            enter_menu();
+            bsp_lvgl_unlock();
+            s_in_card = false;
+        }
+        return;
+    }
+
     demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
 
     if (s_navigation.active >= 0) {
@@ -118,7 +141,9 @@ static void process_input(const input_event_t *input) {
             if (!bsp_lvgl_lock(500)) return;
             demo->exit();
             demo_navigation_complete_exit(&s_navigation);
-            enter_menu();
+            // 测试页退出后回到证件卡主页(菜单从主页维护入口进入)。
+            card_app_enter();
+            s_in_card = true;
             bsp_lvgl_unlock();
         } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
             demo->key(input->btn, input->event);
@@ -269,10 +294,24 @@ void app_main(void) {
     s_ok[6] = true;
 
     if (bsp_lvgl_lock(1000)) {
-        enter_menu();
+        // 开机默认进入证件卡应用;硬件测试菜单降级为维护入口(主页 OK 长按)。
+        card_app_set_menu_launcher(enter_menu);
+        card_app_enter();
+        s_in_card = true;
         bsp_lvgl_unlock();
         s_input_ready = true;
     }
+
+    // 联网校时:后台启动 Wi-Fi STA 与 SNTP,不阻塞界面(失败自动降级)。
+    // 配网 worker 先就位(热点/配网生命周期重活在专用 8KB 栈任务执行)。
+    // 【实验 v21】临时跳过 BT 栈常驻,验证"BT 控制器共存导致 AP 数据面
+    // (DHCP)不可靠"假设:若此版手机能拿到 IP 并打开配置页,则根因确认。
+    ESP_LOGW(TAG, "实验版:BT 栈未初始化,BluFi 配网不可用");
+    card_prov_init();
+    card_net_start();
+
+    card_prov_init();
+    card_net_start();
 
     ESP_LOGI(TAG, "就绪:Display=%d Button=%d Audio=%d Battery=%d",
              s_ok[0], s_ok[1], s_ok[2], s_ok[3]);

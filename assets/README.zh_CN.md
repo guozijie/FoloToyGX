@@ -15,6 +15,28 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
+| 文件 | 说明 |
+| --- | --- |
+| [`fonts/NotoSansSC_400Regular.ttf`](fonts/NotoSansSC_400Regular.ttf) | 源字体：Noto Sans SC，Regular 400，TTF。来源：npm 包 `@expo-google-fonts/noto-sans-sc` v0.4.4（`package/400Regular/NotoSansSC_400Regular.ttf`），经 registry.npmmirror.com 获取。许可：SIL Open Font License 1.1（允许分发）。作为证件卡应用子集字库的 CJK 字形来源。 |
+| [`fonts/app_font_16.c`](fonts/app_font_16.c) | 生成的 LVGL 字库源码：16 px，4 bpp，不压缩。字符清单：可打印 ASCII `0x20-0x7E`，加上从 `main/card_app.c` 提取的 CJK 汉字与中文标点（固定 UI 文案，共 323 个码点）。经 `main/CMakeLists.txt` 的 `target_sources` 编入 `main` 组件。 |
+| [`fonts/app_font_24.c`](fonts/app_font_24.c) | 生成的 LVGL 字库源码：24 px，4 bpp，不压缩。清单与 `app_font_16.c` 相同。用于时钟显示与持卡人姓名。 |
+
+重新生成命令（在仓库根目录运行；需要 `lv_font_conv` ≥ 1.5，通过 `npm install -g lv_font_conv` 安装；`SYM` 为提取出的字符清单，当前保存在提取步骤产出的 `build/font_symbols.txt`）：
+
+```bash
+SYM="$(cat build/font_symbols.txt)"
+for size in 16 24; do
+  lv_font_conv \
+    --font assets/fonts/NotoSansSC_400Regular.ttf \
+    --range 0x20-0x7E --symbols "$SYM" \
+    --size "$size" --bpp 4 --format lvgl --no-compress \
+    --lv-font-name "app_font_${size}" --lv-include lvgl.h \
+    --output "assets/fonts/app_font_${size}.c"
+done
+```
+
+字符清单来源于 `main/card_app.c` 中的固定 UI 文案；文案变更后需重新提取（证件卡应用启动时会运行字形覆盖自检，缺失码点会以 `U+XXXX` 记入日志），并重新生成两个尺寸。
+
 ## 图片（images）
 
 可复用的源图与生成的显示资产放在 `images/`。

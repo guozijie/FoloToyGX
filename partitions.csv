@@ -1,4 +1,11 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
-nvs,      data, nvs,     0x9000,   0x6000,
-phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x7f0000,
+# NVS 扩容到 64KB:除 Wi-Fi 凭据与应用键值外,还需存放收款码图片
+# (120x120 RGB565 = 28800 字节 blob)。工厂应用缩减到 ~7.44MB,实际固件
+# 约 1.5MB,余量充足。校验:tools/verify_firmware.py 会检查合并镜像布局。
+# qrdata:收款码专用分区(64KB,数据面子类型 0x40)。二维码改存此处并用
+# esp_partition_mmap 零内存显示——原 NVS blob 方案需 28.8KB 堆缓冲,
+# 配网后堆不足导致二维码页打不开(v20 真机复现)。
+nvs,      data, nvs,     0x9000,   0x10000,
+phy_init, data, phy,     0x19000,  0x1000,
+factory,  app,  factory, 0x20000,  0x7d0000,
+qrdata,   data, 0x40,    0x7f0000, 0x10000,

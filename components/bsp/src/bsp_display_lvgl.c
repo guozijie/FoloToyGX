@@ -9,7 +9,11 @@
 
 static const char *TAG = "bsp_lvgl";
 
-#define BSP_LVGL_DRAW_BUFFER_LINES 40
+// 40 行单缓冲约 19.2KB;降至 24 行(11.5KB)为 BT 控制器 + Wi-Fi 静态缓冲
+// 腾出 DMA 堆(C3 无 PSRAM,BT/Wi-Fi/LVGL 三者共享内部 DMA 内存,真机实测
+// 40 行时 Wi-Fi 初始化差 1 个静态 RX 缓冲)。刷新次数 8→13 次/帧,
+// 时钟/文本类界面肉眼无感知差异。
+#define BSP_LVGL_DRAW_BUFFER_LINES 24
 
 static lv_display_t *s_disp;
 static bool s_port_initialized;

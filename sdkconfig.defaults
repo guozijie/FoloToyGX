@@ -24,6 +24,8 @@ CONFIG_LV_COLOR_DEPTH_16=y
 CONFIG_LV_DEF_REFR_PERIOD=20
 CONFIG_LV_FONT_MONTSERRAT_14=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
+# 卡片应用:电量/按钮符号使用 20px;正文提示使用 14px。中文文本用
+# assets/fonts 下生成的 Noto Sans SC 子集字体(16/24px),不占内置字体。
 # LVGL 分配器：默认改用系统堆的标准 malloc/realloc/free。
 # 内置 24KB 静态池在复杂圆角/蒙版绘制时会耗尽，lv_malloc 返回 NULL 后 LVGL 断言死循环，
 # 饿死 IDLE 触发 TWDT 冻屏（真机已复现：圆角蒙版表分配失败）。系统堆约 130KB 可用，
@@ -32,6 +34,8 @@ CONFIG_LV_USE_CLIB_MALLOC=y
 
 # --- 系统 ---
 CONFIG_FREERTOS_HZ=1000
+# 事件回调里使用 vsnprintf 记录配网进度,默认 2304 字节栈不足,需 4096。
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 
 # --- Bluetooth LE / NimBLE ---
 # ESP32-C3 仅支持 BLE；示例只启用单连接 peripheral 所需的最小 host 配置。
@@ -44,3 +48,24 @@ CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_BT_NIMBLE_HOST_BASED_PRIVACY=n
 CONFIG_BT_NIMBLE_NVS_PERSIST=n
+
+# BluFi 蓝牙配网(小程序通道):官方安全协商使用 DHM + AES + MD5。
+CONFIG_BT_NIMBLE_BLUFI_ENABLE=y
+CONFIG_MBEDTLS_HARDWARE_MPI=n
+CONFIG_MBEDTLS_DHM_C=y
+
+# --- 内存瘦身:BLE 配网与 Wi-Fi 共存 ---
+# ESP32-C3 无 PSRAM,内部堆约 185KB。真机实测:默认配置下 BT 控制器 +
+# NimBLE 与已连接 Wi-Fi / SoftAP 并存时堆耗尽(表现为 hci inits failed、
+# AP 信标 eb 分配失败)。瘦身项:
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=16
+# 蓝牙控制器:BluFi 只需广播 + 单连接,2 个并发活动足够,控制器内存池
+# 随之缩小;广播流控缓冲 30 条够用。
+CONFIG_BT_CTRL_BLE_MAX_ACT=2
+CONFIG_BT_CTRL_BLE_ADV_REPORT_FLOW_CTRL_NUM=30
+# NimBLE 主机内存池:BluFi 只传少量配网数据,池减半再省 ~5KB 堆
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=6
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12
