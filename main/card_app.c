@@ -11,8 +11,11 @@
 // 页面与交互(派生应用自定义,区别于基线 demo 菜单):
 //   主页     UP/DOWN = 切换底部动作焦点(相册/其它);OK = 进入;OK 长按 = 硬件维护菜单
 //   相册     UP/DOWN = 上一幅/下一幅;OK = 下一幅;OK 长按 = 返回主页
-//   其它     UP/DOWN = 列表项(收款码/连接WiFi);OK = 进入;OK 长按 = 返回主页
-//   收款码   显示 NVS 中上传的微信收款码(120x120 RGB565);OK 长按 = 返回主页
+//   其它     UP/DOWN = 列表项(收款码/个人设置/连接WiFi);OK = 进入;OK 长按 = 返回主页
+//   收款码   显示上传的微信收款码(qrdata 分区);OK 长按 = 返回主页
+//   个人设置 头像预览 + 昵称/说明展示;OK = 循环切换头像(即时存 NVS);
+//            OK 长按 = 返回主页;文字(昵称/说明)在手机配置页编辑(网页
+//            POST /profile 写 NVS 后置脏标记,本模块 1s tick 内自动刷新)
 //   连接WiFi 进入 SoftAP 配网模式(热点 FoloToy-xxxx,配置页 192.168.4.1);
 //            OK = 启动/重启配网;OK 长按 = 退出配网并返回主页
 //
@@ -67,6 +70,10 @@ LV_FONT_DECLARE(app_font_24);
 #define LABEL_MORE           "其它"
 #define LABEL_QR             "收款码"
 #define LABEL_WIFI           "连接WiFi"
+#define LABEL_PROFILE        "个人设置"
+#define LABEL_PROFILE_AVATAR "换个头像"
+#define LABEL_PROFILE_HINT   "文字在手机配置页编辑"
+#define LABEL_PROFILE_CUR    "头像: "
 #define LABEL_QR_EMPTY       "请在配置页上传收款码"
 #define WIFI_LINE_URL        "手机连接后访问"
 #define WIFI_LINE_ADDR       "192.168.4.1"
@@ -92,6 +99,7 @@ static const char *const CARD_TEXTS[] = {
     CARD_NAME_DEFAULT, CARD_STATUS_DEFAULT, CARD_MSG_DEFAULT,
     HINT_HOME, HINT_UNPROV, HINT_ALBUM, HINT_BACK,
     LABEL_ALBUM, LABEL_MORE, LABEL_QR, LABEL_WIFI,
+    LABEL_PROFILE, LABEL_PROFILE_AVATAR, LABEL_PROFILE_HINT, LABEL_PROFILE_CUR,
     LABEL_QR_EMPTY, WIFI_LINE_URL, WIFI_LINE_ADDR,
     WIFI_STATE_ON, WIFI_STATE_OFF,
     WIFI_LINE_APNAME, WIFI_LINE_STACNT, WIFI_LINE_STA0,
@@ -113,11 +121,12 @@ typedef enum {
     PAGE_ALBUM,
     PAGE_LIST,
     PAGE_QR,
+    PAGE_PROFILE,
     PAGE_WIFI,
 } card_page_t;
 
 typedef struct {
-    // NVS 文案(启动时读取,应用生命周期内不变)
+    // NVS 文案(启动时读取,配网网页保存后经脏标记在 tick 内重载)
     char name[32];
     char status[24];
     char msg[64];
@@ -133,15 +142,23 @@ typedef struct {
     lv_obj_t *focus_btn[2];  // 主页动作按钮(相册/其它)
     int focus;               // 主页动作焦点 0=相册 1=其它
 
+    lv_obj_t *name_label;    // 名片昵称(主页)或个人设置页昵称,tick 刷新用
+    lv_obj_t *msg_label;     // 名片留言(主页)或个人设置页说明,tick 刷新用
+    int avatar;              // 头像预设序号(NVS "avatar" 键,0..CARD_AVATAR_COUNT-1)
+    volatile bool profile_dirty; // 网页保存个人信息后置位(httpd 线程写,tick 清)
+
     lv_obj_t *album_art;     // 相册画板容器
     int album_index;
     lv_obj_t *album_caption;
     lv_obj_t *album_index_label;
 
-    lv_obj_t *list_rows[2];  // 其它列表项
+    lv_obj_t *list_rows[3];  // 其它列表项(收款码/个人设置/连接WiFi)
     int list_focus;
     lv_obj_t *ap_btn[2];     // 配网页:打开/关闭热点按钮
     int ap_focus;            // 0=打开 1=关闭
+
+    lv_obj_t *profile_avatar;    // 个人设置页头像预览容器
+    lv_obj_t *profile_av_caption;// 个人设置页头像名称(头像: xx)
 
     lv_obj_t *qr_image;      // 收款码图
     // 二进制收款码存于 qrdata 分区(见 partitions.csv),显示用
@@ -152,7 +169,7 @@ typedef struct {
     bool qr_mapped_ok;
     lv_image_dsc_t qr_dsc;
 
-    lv_obj_t *wifi_lines[4]; // 配网页状态行
+    lv_obj_t *wifi_lines[5]; // 配网页状态行(0..4,含当前 Wi-Fi 行)
     lv_timer_t *saved_timer;
 
     lv_timer_t *tick_timer;  // 1s 周期:时钟+电量+联网状态
@@ -219,6 +236,7 @@ static void load_texts_from_nvs(void) {
     strlcpy(s_card.name, CARD_NAME_DEFAULT, sizeof(s_card.name));
     strlcpy(s_card.status, CARD_STATUS_DEFAULT, sizeof(s_card.status));
     strlcpy(s_card.msg, CARD_MSG_DEFAULT, sizeof(s_card.msg));
+    s_card.avatar = 0;
 
     nvs_handle_t h;
     if (nvs_open("passport_card", NVS_READONLY, &h) != ESP_OK) return;
@@ -228,6 +246,138 @@ static void load_texts_from_nvs(void) {
     nvs_get_str(h, "status", s_card.status, &len);
     len = sizeof(s_card.msg);
     nvs_get_str(h, "msg", s_card.msg, &len);
+    uint8_t av = 0;
+    if (nvs_get_u8(h, "avatar", &av) == ESP_OK &&
+        av < CARD_AVATAR_COUNT) {
+        s_card.avatar = av;
+    }
+    nvs_close(h);
+}
+
+// ---------------------------------------------------------------------------
+// 头像预设:6 款几何风格(无图片资产,纯 make_card 自绘,规避数据指针生命周期)。
+// 序号存 NVS "avatar";网页下拉与设备端循环切换共用此清单。
+// ---------------------------------------------------------------------------
+#define AV(s, pct) ((s) * (pct) / 100) // 按容器边长的百分比取整
+
+// 前置声明:头像绘制依赖 make_card(定义在下方公共构件区)。
+static lv_obj_t *make_card(lv_obj_t *parent, int x, int y, int w, int h,
+                           int radius, uint32_t bg, uint32_t border);
+
+static const uint32_t AVATAR_BGS[CARD_AVATAR_COUNT] = {
+    0x243450, // 人形:深蓝底
+    0x5EC8F8, // 星形:天蓝底
+    0xFFD928, // 太阳:明黄底
+    0x4ADE80, // 叶芽:草绿底
+    0xFF6B6B, // 爱心:红底
+    0xF2F6FA, // 月亮:月白底
+};
+
+static const char *const AVATAR_NAMES[CARD_AVATAR_COUNT] = {
+    "人形", "星形", "太阳", "叶芽", "爱心", "月亮",
+};
+
+// 在圆形底容器内绘制第 index 款图案。所有图形均完整落在容器边界内
+// (LVGL 子对象默认不裁剪到父形状,越界会画出圆形容器外)。
+static void draw_avatar_motif(lv_obj_t *box, int index, int s) {
+    switch (index) {
+    case 0: { // 人形:头 + 肩(默认款)
+        lv_obj_t *head = make_card(box, AV(s, 34), AV(s, 22), AV(s, 31),
+                                   AV(s, 31), LV_RADIUS_CIRCLE,
+                                   C_TEXT_DIM, C_TEXT_DIM);
+        (void)head;
+        lv_obj_t *body = make_card(box, AV(s, 22), AV(s, 59), AV(s, 56),
+                                   AV(s, 25), 8, C_TEXT_DIM, C_TEXT_DIM);
+        (void)body;
+        break;
+    }
+    case 1: { // 星形:四芒十字
+        uint32_t fg = 0xFFFFFF;
+        lv_obj_t *v = make_card(box, AV(s, 46), AV(s, 18), AV(s, 8),
+                                AV(s, 64), 4, fg, fg);
+        (void)v;
+        lv_obj_t *h = make_card(box, AV(s, 18), AV(s, 46), AV(s, 64),
+                                AV(s, 8), 4, fg, fg);
+        (void)h;
+        lv_obj_t *c = make_card(box, AV(s, 40), AV(s, 40), AV(s, 20),
+                                AV(s, 20), LV_RADIUS_CIRCLE, fg, fg);
+        (void)c;
+        break;
+    }
+    case 2: { // 太阳:圆核 + 环形光点
+        uint32_t fg = 0xFFFFFF;
+        lv_obj_t *core = make_card(box, AV(s, 32), AV(s, 32), AV(s, 36),
+                                   AV(s, 36), LV_RADIUS_CIRCLE, fg, fg);
+        (void)core;
+        static const int dots[8][2] = { // 环形均布(百分比坐标)
+            { 50, 10 }, { 84, 24 }, { 90, 50 }, { 78, 82 },
+            { 50, 90 }, { 22, 82 }, { 10, 50 }, { 16, 24 },
+        };
+        for (int i = 0; i < 8; i++) {
+            int d = AV(s, 8);
+            lv_obj_t *ray = make_card(box, AV(s, dots[i][0]) - d / 2,
+                                      AV(s, dots[i][1]) - d / 2, d, d,
+                                      LV_RADIUS_CIRCLE, fg, fg);
+            (void)ray;
+        }
+        break;
+    }
+    case 3: { // 叶芽:茎 + 两片叶
+        uint32_t fg = 0xFFFFFF;
+        lv_obj_t *stem = make_card(box, AV(s, 47), AV(s, 35), AV(s, 6),
+                                   AV(s, 42), 3, fg, fg);
+        (void)stem;
+        lv_obj_t *leaf_l = make_card(box, AV(s, 16), AV(s, 26), AV(s, 26),
+                                     AV(s, 26), LV_RADIUS_CIRCLE, fg, fg);
+        (void)leaf_l;
+        lv_obj_t *leaf_r = make_card(box, AV(s, 58), AV(s, 20), AV(s, 26),
+                                     AV(s, 26), LV_RADIUS_CIRCLE, fg, fg);
+        (void)leaf_r;
+        break;
+    }
+    case 4: { // 爱心:双圆 + 45° 旋转方块
+        uint32_t fg = 0xFFFFFF;
+        lv_obj_t *l = make_card(box, AV(s, 18), AV(s, 24), AV(s, 28),
+                                AV(s, 28), LV_RADIUS_CIRCLE, fg, fg);
+        (void)l;
+        lv_obj_t *r = make_card(box, AV(s, 54), AV(s, 24), AV(s, 28),
+                                AV(s, 28), LV_RADIUS_CIRCLE, fg, fg);
+        (void)r;
+        lv_obj_t *wedge = make_card(box, AV(s, 32), AV(s, 34), AV(s, 36),
+                                    AV(s, 36), 6, fg, fg);
+        // 旋转以对象中心为轴,方块对角线朝下形成心形尖角
+        lv_obj_set_style_transform_angle(wedge, 450, 0);
+        break;
+    }
+    default: { // 月亮:暗圆 + 底色咬合出月牙
+        uint32_t moon = 0x243450;
+        lv_obj_t *base = make_card(box, AV(s, 20), AV(s, 22), AV(s, 56),
+                                   AV(s, 56), LV_RADIUS_CIRCLE, moon, moon);
+        (void)base;
+        lv_obj_t *bite = make_card(box, AV(s, 40), AV(s, 12), AV(s, 56),
+                                   AV(s, 56), LV_RADIUS_CIRCLE,
+                                   AVATAR_BGS[5], AVATAR_BGS[5]);
+        (void)bite;
+        break;
+    }
+    }
+}
+
+static lv_obj_t *make_avatar(lv_obj_t *parent, int x, int y, int size,
+                             int index) {
+    if (index < 0 || index >= CARD_AVATAR_COUNT) index = 0;
+    lv_obj_t *box = make_card(parent, x, y, size, size, LV_RADIUS_CIRCLE,
+                              AVATAR_BGS[index], AVATAR_BGS[index]);
+    draw_avatar_motif(box, index, size);
+    return box;
+}
+
+static void save_avatar_to_nvs(void) {
+    nvs_handle_t h;
+    if (nvs_open("passport_card", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, "avatar", (uint8_t)s_card.avatar) == ESP_OK) {
+        nvs_commit(h);
+    }
     nvs_close(h);
 }
 
@@ -375,8 +525,20 @@ static void refresh_wifi_icon(void) {
 // 1s 周期:时钟 + 电量 + 联网状态(运行于 LVGL 任务,已持锁)。
 // 时钟只在主页刷新,其它页面不显示墙钟。
 static void refresh_wifi_page(void); // 前置声明:tick 与页面构建共用
+static void show_page(card_page_t page); // 前置声明:tick 脏标记刷新用
 static void tick_cb(lv_timer_t *t) {
     (void)t;
+    // 网页保存个人信息(httpd 线程只置脏标记):此处重载 NVS 文案并刷新。
+    if (s_card.profile_dirty) {
+        s_card.profile_dirty = false;
+        load_texts_from_nvs();
+        if (s_card.page == PAGE_HOME) {
+            show_page(PAGE_HOME); // 重建主页:新昵称/留言/头像
+        } else if (s_card.page == PAGE_PROFILE) {
+            if (s_card.name_label) lv_label_set_text(s_card.name_label, s_card.name);
+            if (s_card.msg_label) lv_label_set_text(s_card.msg_label, s_card.msg);
+        }
+    }
     if (s_card.page == PAGE_HOME) {
         refresh_home_clock();
         refresh_wifi_icon();
@@ -426,19 +588,15 @@ static void build_home(void) {
     // 名片卡:头像圆环 + 姓名 + 状态行 + 留言
     lv_obj_t *card = make_card(s_card.scr, 12, 70, 216, 138, 16, C_SURFACE, C_BORDER);
 
-    // 头像:圆形底 + 几何人形(头 + 肩),LVGL 9.5 无用户符号,自绘最稳。
-    lv_obj_t *avatar = make_card(card, 16, 24, 64, 64, LV_RADIUS_CIRCLE,
-                                 C_SURFACE_HI, C_SURFACE_HI);
-    lv_obj_t *head = make_card(avatar, 22, 14, 20, 20, LV_RADIUS_CIRCLE,
-                               C_TEXT_DIM, C_TEXT_DIM);
-    (void)head;
-    lv_obj_t *body = make_card(avatar, 14, 38, 36, 16, 8,
-                               C_TEXT_DIM, C_TEXT_DIM);
-    (void)body;
+    // 头像:NVS 预设序号,几何自绘(6 款可切换,见个人设置页)
+    make_avatar(card, 16, 24, 64, s_card.avatar);
 
-    make_label(card, s_card.name, &app_font_24, C_TEXT);
-    lv_obj_t *name = lv_obj_get_child(card, lv_obj_get_child_cnt(card) - 1);
+    // 昵称 24px;限宽截尾(DOT),避免长昵称覆盖状态行
+    lv_obj_t *name = make_label(card, s_card.name, &app_font_24, C_TEXT);
     lv_obj_set_pos(name, 92, 12);
+    lv_obj_set_width(name, 116);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    s_card.name_label = name;
 
     lv_obj_t *dot = make_card(card, 92, 52, 10, 10, LV_RADIUS_CIRCLE,
                               C_OK, C_OK);
@@ -448,8 +606,9 @@ static void build_home(void) {
 
     lv_obj_t *msg = make_label(card, s_card.msg, &app_font_16, C_TEXT_DIM);
     lv_obj_set_pos(msg, 92, 76);
-    lv_obj_set_width(msg, 112);
+    lv_obj_set_width(msg, 116);
     lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
+    s_card.msg_label = msg;
 
     // 未配网提示:没有存储凭据时,主页提示改指路"其它-连接WiFi"。
     bool unprovisioned = !card_net_has_credentials() && !card_net_wifi_connected();
@@ -568,10 +727,10 @@ static void album_show(int index) {
 }
 
 // ---------------------------------------------------------------------------
-// 其它页:两行列表(收款码 / 连接WiFi)
+// 其它页:三行列表(收款码 / 个人设置 / 连接WiFi)
 // ---------------------------------------------------------------------------
 static void refresh_list_focus(void) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         bool sel = (i == s_card.list_focus);
         lv_obj_t *row = s_card.list_rows[i];
         lv_obj_set_style_bg_color(row, lv_color_hex(sel ? C_SURFACE_HI : C_SURFACE), 0);
@@ -594,9 +753,9 @@ static void build_list(void) {
     lv_obj_set_pos(title, 16, 10);
     build_battery_row(s_card.scr);
 
-    static const char *const items[2] = { LABEL_QR, LABEL_WIFI };
-    for (int i = 0; i < 2; i++) {
-        lv_obj_t *row = make_card(s_card.scr, 16, 90 + i * 78, 208, 62, 12,
+    static const char *const items[3] = { LABEL_QR, LABEL_PROFILE, LABEL_WIFI };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *row = make_card(s_card.scr, 16, 76 + i * 74, 208, 62, 12,
                                   C_SURFACE, C_BORDER);
         lv_obj_t *label = make_label(row, items[i], &app_font_16, C_TEXT_DIM);
         lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
@@ -646,6 +805,62 @@ static void build_qr(void) {
 
     lv_obj_t *hint = make_label(s_card.scr, HINT_BACK, &app_font_16, C_TEXT_DIM);
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -8);
+}
+
+// ---------------------------------------------------------------------------
+// 个人设置页:头像预览 + 昵称/说明展示 + 换头像(循环切换,即时存 NVS)。
+// 文字编辑在手机配置页(POST /profile 写 NVS,脏标记经 tick 回填本页)。
+// ---------------------------------------------------------------------------
+static void refresh_profile_caption(void) {
+    if (!s_card.profile_av_caption) return;
+    char line[40];
+    snprintf(line, sizeof(line), "%s%s", LABEL_PROFILE_CUR,
+             AVATAR_NAMES[s_card.avatar % CARD_AVATAR_COUNT]);
+    lv_label_set_text(s_card.profile_av_caption, line);
+}
+
+static void build_profile(void) {
+    s_card.scr = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_card.scr, lv_color_hex(C_BG), 0);
+    lv_obj_set_style_pad_all(s_card.scr, 0, 0);
+
+    lv_obj_t *title = make_label(s_card.scr, LABEL_PROFILE, &app_font_24, C_TEXT);
+    lv_obj_set_pos(title, 16, 10);
+    build_battery_row(s_card.scr);
+
+    // 左侧:头像预览(96px) + 头像名称
+    s_card.profile_avatar = make_avatar(s_card.scr, 16, 62, 96, s_card.avatar);
+    s_card.profile_av_caption = make_label(s_card.scr, "", &app_font_16, C_TEXT_DIM);
+    lv_obj_set_pos(s_card.profile_av_caption, 22, 168);
+    refresh_profile_caption();
+
+    // 右侧:昵称(24px,限宽截尾) + 个性化说明(16px,换行)
+    lv_obj_t *name = make_label(s_card.scr, s_card.name, &app_font_24, C_TEXT);
+    lv_obj_set_pos(name, 124, 66);
+    lv_obj_set_width(name, 104);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+    s_card.name_label = name;
+
+    lv_obj_t *msg = make_label(s_card.scr, s_card.msg, &app_font_16, C_TEXT_DIM);
+    lv_obj_set_pos(msg, 124, 106);
+    lv_obj_set_width(msg, 104);
+    lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
+    s_card.msg_label = msg;
+
+    // 换头像按钮:OK 单击循环切换,即时保存(纯 NVS 写,无阻塞调用)
+    lv_obj_t *btn = make_card(s_card.scr, 16, 202, 208, 52, 12,
+                              C_SURFACE, C_BORDER);
+    lv_obj_t *label = make_label(btn, LABEL_PROFILE_AVATAR, &app_font_16, C_TEXT);
+    lv_obj_center(label);
+    (void)btn;
+
+    // 提示行:文字编辑入口在手机配置页
+    lv_obj_t *edit_hint = make_label(s_card.scr, LABEL_PROFILE_HINT,
+                                     &app_font_16, C_TEXT_DIM);
+    lv_obj_align(edit_hint, LV_ALIGN_BOTTOM_MID, 0, -34);
+
+    lv_obj_t *hint = make_label(s_card.scr, HINT_BACK, &app_font_16, C_TEXT_DIM);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -10);
 }
 
 // ---------------------------------------------------------------------------
@@ -754,22 +969,31 @@ static void show_page(card_page_t page) {
     s_card.time_label = NULL;
     s_card.date_label = NULL;
     s_card.wifi_icon = NULL;
+    s_card.name_label = NULL;
+    s_card.msg_label = NULL;
     s_card.album_art = NULL;
     s_card.album_caption = NULL;
     s_card.album_index_label = NULL;
+    s_card.profile_avatar = NULL;
+    s_card.profile_av_caption = NULL;
     for (int i = 0; i < 5; i++) s_card.wifi_lines[i] = NULL;
     s_card.ap_btn[0] = NULL;
     s_card.ap_btn[1] = NULL;
     switch (page) {
-    case PAGE_HOME:  build_home();  break;
-    case PAGE_ALBUM: build_album(); break;
-    case PAGE_LIST:  build_list();  break;
-    case PAGE_QR:    build_qr();    break;
-    case PAGE_WIFI:  build_wifi_page(); break;
+    case PAGE_HOME:    build_home();    break;
+    case PAGE_ALBUM:   build_album();   break;
+    case PAGE_LIST:    build_list();    break;
+    case PAGE_QR:      build_qr();      break;
+    case PAGE_PROFILE: build_profile(); break;
+    case PAGE_WIFI:    build_wifi_page(); break;
     }
     lv_screen_load(s_card.scr);
     lv_obj_fade_in(s_card.scr, 200, 0); // 页面进入:200ms 淡入
     if (prev) lv_obj_delete(prev);
+}
+
+void card_app_mark_profile_dirty(void) {
+    s_card.profile_dirty = true; // 单字布尔写,任意线程安全;tick 内消费
 }
 
 void card_app_enter(void) {
@@ -788,6 +1012,11 @@ void card_app_enter(void) {
 
     s_card.focus = 0;
     s_card.list_focus = 0;
+    s_card.profile_dirty = false;
+    s_card.name_label = NULL;
+    s_card.msg_label = NULL;
+    s_card.profile_avatar = NULL;
+    s_card.profile_av_caption = NULL;
     s_card.qr_mapped = NULL;
     s_card.qr_mapped_ok = false;
     s_card.saved_timer = NULL;
@@ -858,15 +1087,44 @@ void card_app_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
             return;
         }
         if (bsp_lvgl_lock(200)) {
-            if (btn == BSP_BTN_UP || btn == BSP_BTN_DOWN) {
-                s_card.list_focus ^= 1; // 两项列表:UP/DOWN 均切换
+            if (btn == BSP_BTN_UP) {
+                s_card.list_focus = (s_card.list_focus + 2) % 3; // 三项循环上移
+            } else if (btn == BSP_BTN_DOWN) {
+                s_card.list_focus = (s_card.list_focus + 1) % 3;
             } else if (btn == BSP_BTN_OK) {
-                card_page_t target = s_card.list_focus == 0 ? PAGE_QR : PAGE_WIFI;
+                card_page_t target;
+                if (s_card.list_focus == 0) target = PAGE_QR;
+                else if (s_card.list_focus == 1) target = PAGE_PROFILE;
+                else target = PAGE_WIFI;
                 show_page(target);
                 bsp_lvgl_unlock();
                 return;
             }
             refresh_list_focus();
+            bsp_lvgl_unlock();
+        }
+        break;
+
+    case PAGE_PROFILE:
+        if (ev != BSP_BTN_CLICK && ev != BSP_BTN_LONG) return;
+        if (ev == BSP_BTN_LONG) {
+            if (btn == BSP_BTN_OK && bsp_lvgl_lock(200)) {
+                show_page(PAGE_HOME);
+                bsp_lvgl_unlock();
+            }
+            return;
+        }
+        // OK 单击:循环切换头像并即时保存(NVS 写为毫秒级,回调内可承受;
+        // 不涉及 LVGL 之外的慢操作,符合按键回调非阻塞约定)
+        if (btn == BSP_BTN_OK && bsp_lvgl_lock(200)) {
+            s_card.avatar = (s_card.avatar + 1) % CARD_AVATAR_COUNT;
+            save_avatar_to_nvs();
+            // 重绘预览:先建新后删旧,避免过渡期无内容
+            lv_obj_t *old = s_card.profile_avatar;
+            s_card.profile_avatar =
+                make_avatar(s_card.scr, 16, 62, 96, s_card.avatar);
+            if (old) lv_obj_delete(old);
+            refresh_profile_caption();
             bsp_lvgl_unlock();
         }
         break;

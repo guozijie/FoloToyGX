@@ -20,7 +20,7 @@ Store reusable font files and generated font sources in `fonts/`.
 | File | Details |
 | --- | --- |
 | [`fonts/NotoSansSC_400Regular.ttf`](fonts/NotoSansSC_400Regular.ttf) | Source font: Noto Sans SC, Regular 400, TTF. Source: npm package `@expo-google-fonts/noto-sans-sc` v0.4.4 (`package/400Regular/NotoSansSC_400Regular.ttf`), fetched via registry.npmmirror.com. License: SIL Open Font License 1.1 (redistribution permitted). Used as the CJK glyph source for the card application subset fonts below. |
-| [`fonts/app_font_16.c`](fonts/app_font_16.c) | Generated LVGL font source: 16 px, 4 bpp, uncompressed. Character inventory: printable ASCII `0x20-0x7E` plus the CJK characters and CJK punctuation extracted from `main/card_app.c` (fixed UI texts; 323 code points). Compiled into the `main` component via `main/CMakeLists.txt` `target_sources`. |
+| [`fonts/app_font_16.c`](fonts/app_font_16.c) | Generated LVGL font source: 16 px, 4 bpp, uncompressed. Character inventory: printable ASCII `0x20-0x7E` plus GB2312 areas 01–09 (CJK punctuation and symbols) and 16–55 (level-1 hanzi), 4437 code points total. The expanded inventory covers user-entered nickname and personal-message text (edited on the provisioning web page); fixed UI texts additionally pass a runtime glyph self-check in `main/card_app.c`. Compiled into the `main` component via `main/CMakeLists.txt` `target_sources`. |
 | [`fonts/app_font_24.c`](fonts/app_font_24.c) | Generated LVGL font source: 24 px, 4 bpp, uncompressed. Same inventory as `app_font_16.c`. Used for the clock and the card-holder name. |
 
 Regeneration command (run from the repository root; requires `lv_font_conv` ≥ 1.5, installed via `npm install -g lv_font_conv`; `SYM` is the contents of the extracted inventory, currently saved as `build/font_symbols.txt` after running the extraction step):
@@ -37,7 +37,7 @@ for size in 16 24; do
 done
 ```
 
-The inventory is derived from the fixed UI texts in `main/card_app.c`; when those texts change, re-extract (the card app also runs a runtime glyph self-check that logs any missing code point as `U+XXXX` at startup) and regenerate both sizes.
+The inventory is GB2312 areas 01–09 plus 16–55 (level-1 hanzi) and printable ASCII, generated from the encoding table with Python into `build/font_symbols.txt`. This fixed superset renders any user-entered nickname or personal message from the provisioning web page without per-text regeneration. When fixed UI texts change, the card app's runtime glyph self-check still logs any missing code point as `U+XXXX` at startup; extend the Python extraction step if new fixed texts fall outside GB2312 level 1.
 
 ## Images
 

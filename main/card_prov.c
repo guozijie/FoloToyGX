@@ -1,13 +1,20 @@
 // main/card_prov.c —— SoftAP 网页配网实现(见 card_prov.h)。
 //
 // 网页交互协议:
-//   GET  /      -> 内嵌中文配置页(HTML)
-//   POST /save  -> "ssid=<url编码>&pwd=<url编码>";保存凭据后自动恢复 STA 连接
-//   POST /qr    -> 原始 RGB565 字节(120x120=28800 字节,浏览器端裁剪压缩)
+//   GET  /        -> 内嵌中文配置页(HTML)
+//   GET  /status  -> 连接状态/事件日志/已存凭据/当前个人信息(JSON,轮询)
+//   GET  /scan    -> 扫描列表 JSON(防手输错误)
+//   POST /save    -> "ssid=<url编码>&pwd=<url编码>";保存凭据后自动恢复 STA 连接
+//   POST /profile -> "name=<url编码>&msg=<url编码>&avatar=<0..5>";
+//                    保存个人信息(昵称/个性化说明/头像)到 NVS 并通知
+//                    card_app 脏标记刷新(设备界面 1s 内自动更新)
+//   POST /qr      -> 原始 RGB565 字节(120x120=28800 字节,浏览器端裁剪压缩)
+//   POST /close   -> 网页请求关闭热点
 // 并发说明:httpd 回调运行在 httpd 任务;只做有界操作,改状态/写 NVS,
 // 不触碰 LVGL。保存 Wi-Fi 后延迟 1.5s 关闭配网(给响应留出发送时间)。
 #include "card_prov.h"
 
+#include "card_app.h"
 #include "card_blufi.h"
 #include "card_form.h"
 #include "card_net.h"
@@ -116,6 +123,23 @@ static const char PROV_PAGE[] =
 "<input type=\"file\" id=\"qrfile\" accept=\"image/*\">"
 "<button onclick=\"uploadQr()\">上传收款码</button>"
 "<p>图片将在手机端居中裁剪并压缩为 120×120 后上传。</p></div>"
+"<div class=\"card\"><label>个人信息(证件卡展示)</label>"
+"<label>昵称</label>"
+"<input id=\"pname\" maxlength=\"8\" placeholder=\"最多 8 个字\">"
+"<label>个性化说明</label>"
+"<input id=\"pmsg\" maxlength=\"16\" placeholder=\"一句话介绍自己,最多 16 字\">"
+"<label>头像</label>"
+"<select id=\"pavatar\">"
+"<option value=\"0\">人形(默认)</option>"
+"<option value=\"1\">星形</option>"
+"<option value=\"2\">太阳</option>"
+"<option value=\"3\">叶芽</option>"
+"<option value=\"4\">爱心</option>"
+"<option value=\"5\">月亮</option>"
+"</select>"
+"<button onclick=\"saveProfile()\">保存个人信息</button>"
+"<p>保存后设备界面将在 1 秒内自动刷新;头像也可在设备"
+"「其它-个人设置」页用 OK 键直接切换。</p></div>"
 "<div class=\"card\"><button onclick=\"closeAp()\">关闭热点(切回 Wi-Fi 联网)</button></div>"
 "<div class=\"card\"><label>连接进度(实时日志)</label>"
 "<div id=\"log\">等待设备事件...</div></div>"
@@ -139,6 +163,13 @@ static const char PROV_PAGE[] =
 "const pwdEl=document.getElementById('pwd');"
 "if(j.ssid&&!sidEl.value)sidEl.value=j.ssid;" // 预填当前 Wi-Fi,方便换网时微调
 "if(j.pwd&&!pwdEl.value)pwdEl.value=j.pwd;"  // 预填已存密码
+"const pnEl=document.getElementById('pname');"
+"const pmEl=document.getElementById('pmsg');"
+"const paEl=document.getElementById('pavatar');"
+"if(j.name&&!pnEl.value)pnEl.value=j.name;"          // 预填个人信息
+"if(j.msg&&!pmEl.value)pmEl.value=j.msg;"
+"if(j.avatar!==undefined&&!paEl.dataset.filled){"
+"paEl.value=String(j.avatar);paEl.dataset.filled='1'}"
 "if(j.logs&&j.logs.length>shownLogs){"
 "for(let i=shownLogs;i<j.logs.length;i++)addLog(j.logs[i]);"
 "shownLogs=j.logs.length}"
@@ -193,6 +224,14 @@ static const char PROV_PAGE[] =
 "const r=await fetch('/qr',{method:'POST',body:buf,"
 "headers:{'Content-Type':'application/octet-stream'}});"
 "msg(r.ok?'收款码已保存':'上传失败，请重试')}"
+"async function saveProfile(){"
+"const n=document.getElementById('pname').value.trim();"
+"const m=document.getElementById('pmsg').value.trim();"
+"const a=document.getElementById('pavatar').value;"
+"if(!n){msg('昵称不能为空');return}"
+"const body=new URLSearchParams({name:n,msg:m,avatar:a}).toString();"
+"const r=await fetch('/profile',{method:'POST',body:body});"
+"msg(r.ok?'个人信息已保存,设备界面将自动刷新':'保存失败,请重试')}"
 "</script></body></html>";
 
 // ---------------------------------------------------------------------------
@@ -270,7 +309,7 @@ static void ap_sta_event(void *arg, esp_event_base_t base, int32_t id, void *dat
 }
 
 
-// /status:连接状态 + 事件日志 + 已存凭据(供页面预填),轮询展示进度。
+// /status:连接状态 + 事件日志 + 已存凭据/个人信息(供页面预填),轮询展示进度。
 static esp_err_t handler_status(httpd_req_t *req) {
     ESP_LOGD(TAG, "HTTP GET /status");
     char logs[1024];
@@ -280,24 +319,40 @@ static esp_err_t handler_status(httpd_req_t *req) {
     char ip[16];
     card_net_current_ip(ip, sizeof(ip));
 
-    // 已存凭据(本机局域网页面,供换网时预填)
+    // 已存凭据与个人信息(本机局域网页面,供换网/编辑时预填)
     char pwd[65] = { 0 };
+    char name[33] = { 0 };
+    char msg[65] = { 0 };
+    uint8_t avatar = 0;
     nvs_handle_t h;
     if (nvs_open("passport_card", NVS_READONLY, &h) == ESP_OK) {
         size_t len = sizeof(pwd);
         nvs_get_str(h, "wifi_pwd", pwd, &len);
+        len = sizeof(name);
+        nvs_get_str(h, "name", name, &len);
+        len = sizeof(msg);
+        nvs_get_str(h, "msg", msg, &len);
+        nvs_get_u8(h, "avatar", &avatar);
         nvs_close(h);
     }
     // JSON 安全:替换引号与反斜杠
     for (char *p = pwd; *p; p++) {
         if (*p == '"' || *p == '\\') *p = '\'';
     }
+    for (char *p = name; *p; p++) {
+        if (*p == '"' || *p == '\\') *p = '\'';
+    }
+    for (char *p = msg; *p; p++) {
+        if (*p == '"' || *p == '\\') *p = '\'';
+    }
 
-    static char body[1600];
+    static char body[2048];
     int n = snprintf(body, sizeof(body),
                      "{\"state\":%d,\"ssid\":\"%.32s\",\"pwd\":\"%.64s\","
+                     "\"name\":\"%.32s\",\"msg\":\"%.64s\",\"avatar\":%u,"
                      "\"ip\":\"%.15s\",\"ap\":%d,\"sta\":%d,\"logs\":%s}",
-                     card_net_state(), ssid, pwd, ip,
+                     card_net_state(), ssid, pwd, name, msg,
+                     (unsigned)avatar, ip,
                      s_prov.wifi_ap_started ? 1 : 0,
                      card_prov_sta_count(), logs);
     if (n < 0 || n >= (int)sizeof(body)) n = sizeof(body) - 1;
@@ -305,6 +360,57 @@ static esp_err_t handler_status(httpd_req_t *req) {
     esp_err_t ret = httpd_resp_send(req, body, n);
     refresh_inactivity_exit(); // 页面仍在轮询 = 配网会话保持活跃
     return ret;
+}
+
+// POST /profile:保存个人信息(昵称/个性化说明/头像)到 NVS,并通知
+// card_app 在 LVGL 任务内刷新界面(httpd 线程只置脏标记,不碰 LVGL)。
+static esp_err_t handler_profile(httpd_req_t *req) {
+    ESP_LOGI(TAG, "HTTP POST /profile (个人信息提交到达)");
+    char body[512];
+    int len = req->content_len;
+    if (len <= 0 || len >= (int)sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body too long");
+        return ESP_OK;
+    }
+    int got = 0;
+    while (got < len) { // 分块接收,单次 recv 可能只收到部分
+        int n = httpd_req_recv(req, body + got, len - got);
+        if (n <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv failed");
+            return ESP_OK;
+        }
+        got += n;
+    }
+    body[got] = '\0';
+
+    char name[33] = { 0 }, msg[65] = { 0 }, av_str[8] = { 0 };
+    card_form_field(body, "name", name, sizeof(name));
+    card_form_field(body, "msg", msg, sizeof(msg));
+    card_form_field(body, "avatar", av_str, sizeof(av_str));
+    if (name[0] == '\0') {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "name required");
+        return ESP_OK;
+    }
+    int av = atoi(av_str);
+    if (av < 0 || av >= CARD_AVATAR_COUNT) av = 0;
+
+    nvs_handle_t h;
+    if (nvs_open("passport_card", NVS_READWRITE, &h) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "nvs open failed");
+        return ESP_OK;
+    }
+    nvs_set_str(h, "name", name);
+    nvs_set_str(h, "msg", msg);
+    nvs_set_u8(h, "avatar", (uint8_t)av);
+    nvs_commit(h);
+    nvs_close(h);
+    ESP_LOGI(TAG, "个人信息已保存: name=%.32s msg长度=%d avatar=%d",
+             name, (int)strlen(msg), av);
+
+    card_app_mark_profile_dirty(); // 设备界面 1s tick 内自动刷新
+    httpd_resp_send(req, "OK", 2);
+    refresh_inactivity_exit();
+    return ESP_OK;
 }
 
 static esp_err_t handler_save(httpd_req_t *req) {
@@ -498,12 +604,15 @@ bool card_prov_start(void) {
                                .handler = handler_qr };
         httpd_uri_t uri_scan = { .uri = "/scan", .method = HTTP_GET,
                                  .handler = handler_scan };
+        httpd_uri_t uri_profile = { .uri = "/profile", .method = HTTP_POST,
+                                    .handler = handler_profile };
         httpd_register_uri_handler(s_prov.server, &uri_index);
         httpd_register_uri_handler(s_prov.server, &uri_status);
         httpd_register_uri_handler(s_prov.server, &uri_save);
         httpd_register_uri_handler(s_prov.server, &uri_close);
         httpd_register_uri_handler(s_prov.server, &uri_qr);
         httpd_register_uri_handler(s_prov.server, &uri_scan);
+        httpd_register_uri_handler(s_prov.server, &uri_profile);
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "HTTP 服务启动失败: %s", esp_err_to_name(err));

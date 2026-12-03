@@ -18,7 +18,7 @@
 | 文件 | 说明 |
 | --- | --- |
 | [`fonts/NotoSansSC_400Regular.ttf`](fonts/NotoSansSC_400Regular.ttf) | 源字体：Noto Sans SC，Regular 400，TTF。来源：npm 包 `@expo-google-fonts/noto-sans-sc` v0.4.4（`package/400Regular/NotoSansSC_400Regular.ttf`），经 registry.npmmirror.com 获取。许可：SIL Open Font License 1.1（允许分发）。作为证件卡应用子集字库的 CJK 字形来源。 |
-| [`fonts/app_font_16.c`](fonts/app_font_16.c) | 生成的 LVGL 字库源码：16 px，4 bpp，不压缩。字符清单：可打印 ASCII `0x20-0x7E`，加上从 `main/card_app.c` 提取的 CJK 汉字与中文标点（固定 UI 文案，共 323 个码点）。经 `main/CMakeLists.txt` 的 `target_sources` 编入 `main` 组件。 |
+| [`fonts/app_font_16.c`](fonts/app_font_16.c) | 生成的 LVGL 字库源码：16 px，4 bpp，不压缩。字符清单：可打印 ASCII `0x20-0x7E`，加上 GB2312 区 01-09（中文标点与符号）与区 16-55（一级汉字），共 4437 个码点。扩容后的清单覆盖用户在配网页编辑的昵称与个性化说明文本；固定 UI 文案另有 `main/card_app.c` 启动时的字形覆盖自检兜底。经 `main/CMakeLists.txt` 的 `target_sources` 编入 `main` 组件。 |
 | [`fonts/app_font_24.c`](fonts/app_font_24.c) | 生成的 LVGL 字库源码：24 px，4 bpp，不压缩。清单与 `app_font_16.c` 相同。用于时钟显示与持卡人姓名。 |
 
 重新生成命令（在仓库根目录运行；需要 `lv_font_conv` ≥ 1.5，通过 `npm install -g lv_font_conv` 安装；`SYM` 为提取出的字符清单，当前保存在提取步骤产出的 `build/font_symbols.txt`）：
@@ -35,7 +35,7 @@ for size in 16 24; do
 done
 ```
 
-字符清单来源于 `main/card_app.c` 中的固定 UI 文案；文案变更后需重新提取（证件卡应用启动时会运行字形覆盖自检，缺失码点会以 `U+XXXX` 记入日志），并重新生成两个尺寸。
+字符清单为 GB2312 区 01-09、区 16-55（一级汉字）与可打印 ASCII，用 Python 从编码表生成并保存到 `build/font_symbols.txt`。该固定超集可显示配网页提交的任意昵称与个性化说明，无需按文本重新生成。固定 UI 文案变更时，证件卡应用启动时的字形覆盖自检仍会把缺失码点以 `U+XXXX` 记入日志；若新文案超出 GB2312 一级字库范围，需扩展 Python 提取步骤。
 
 ## 图片（images）
 

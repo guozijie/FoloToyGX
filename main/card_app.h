@@ -19,3 +19,10 @@ void card_app_set_menu_launcher(void (*launcher)(void));
 
 // 取走并清除"请求进入维护菜单"标志。返回 true 表示 main.c 应切换到菜单。
 bool card_app_take_menu_request(void);
+
+// 头像预设数量(card_prov 的网页下拉与设备端共用;序号存 NVS "avatar")。
+#define CARD_AVATAR_COUNT 6
+
+// 配网网页已保存个人信息(httpd 线程调用,仅置脏标记,无锁需求)。
+// 界面在 1s tick 内重新加载 NVS 文案并刷新对应页面。
+void card_app_mark_profile_dirty(void);

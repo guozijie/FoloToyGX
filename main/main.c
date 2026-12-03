@@ -303,13 +303,10 @@ void app_main(void) {
     }
 
     // 联网校时:后台启动 Wi-Fi STA 与 SNTP,不阻塞界面(失败自动降级)。
-    // 配网 worker 先就位(热点/配网生命周期重活在专用 8KB 栈任务执行)。
-    // 【实验 v21】临时跳过 BT 栈常驻,验证"BT 控制器共存导致 AP 数据面
-    // (DHCP)不可靠"假设:若此版手机能拿到 IP 并打开配置页,则根因确认。
+    // 配网 worker 先就位(热点/配网生命周期重活在专用栈任务执行)。
+    // 【实验 v21】BT 栈未常驻:BT 控制器共存会破坏 AP 数据面(DHCP),
+    // 已由 v21 对照实验定案;网页配网优先,BluFi 通道暂不可用(代码保留)。
     ESP_LOGW(TAG, "实验版:BT 栈未初始化,BluFi 配网不可用");
-    card_prov_init();
-    card_net_start();
-
     card_prov_init();
     card_net_start();
 

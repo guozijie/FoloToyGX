@@ -26,6 +26,9 @@ CONFIG_LV_FONT_MONTSERRAT_14=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 # 卡片应用:电量/按钮符号使用 20px;正文提示使用 14px。中文文本用
 # assets/fonts 下生成的 Noto Sans SC 子集字体(16/24px),不占内置字体。
+# 字体扩容至 GB2312 一级字库(4437 码点)后,24px 字体位图总量约 1.1MB,
+# 超出 LVGL 默认 20 位 bitmap_index 上限(约 1MB),需启用 32 位索引。
+CONFIG_LV_FONT_FMT_TXT_LARGE=y
 # LVGL 分配器：默认改用系统堆的标准 malloc/realloc/free。
 # 内置 24KB 静态池在复杂圆角/蒙版绘制时会耗尽，lv_malloc 返回 NULL 后 LVGL 断言死循环，
 # 饿死 IDLE 触发 TWDT 冻屏（真机已复现：圆角蒙版表分配失败）。系统堆约 130KB 可用，
